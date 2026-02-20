@@ -28,8 +28,14 @@ export interface MoltbotConfig {
   };
 }
 
+export interface RetainFilter {
+  minContentLength?: number; // Skip retaining conversations shorter than this (default: 50)
+  excludePatterns?: string[]; // Skip retaining if content matches any of these patterns (substring match)
+}
+
 export interface PluginConfig {
   bankMission?: string;
+  bankId?: string; // Override bank name directly (e.g. 'marvin') — takes priority over dynamicBankId and bankIdPrefix
   embedPort?: number;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
@@ -43,6 +49,8 @@ export interface PluginConfig {
   dynamicBankId?: boolean; // Enable per-channel memory banks (default: true)
   bankIdPrefix?: string; // Prefix for bank IDs (e.g. 'prod' -> 'prod-slack-C123')
   excludeProviders?: string[]; // Message providers to exclude from recall/retain (e.g. ['telegram', 'discord'])
+  maxRecallTokens?: number; // Max tokens for auto-recall injection (default: 1024)
+  retainFilter?: RetainFilter; // Content filtering for auto-retain to reduce noise
 }
 
 export interface ServiceConfig {

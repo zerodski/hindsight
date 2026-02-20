@@ -214,6 +214,7 @@ interface PluginHookAgentContext {
 
 /**
  * Derive a bank ID from the agent context.
+ * Priority: bankId (direct override) > dynamicBankId > static default
  * Creates per-user banks: {messageProvider}-{senderId}
  * Falls back to default bank when context is unavailable.
  */
@@ -221,6 +222,11 @@ function deriveBankId(
   ctx: PluginHookAgentContext | undefined,
   pluginConfig: PluginConfig
 ): string {
+  // Direct bank ID override — highest priority
+  if (pluginConfig.bankId) {
+    return pluginConfig.bankId;
+  }
+
   // If dynamic bank ID is disabled, use static bank
   if (pluginConfig.dynamicBankId === false) {
     return pluginConfig.bankIdPrefix
@@ -439,7 +445,10 @@ function getPluginConfig(api: MoltbotPluginAPI): PluginConfig {
     // Dynamic bank ID options (default: enabled)
     dynamicBankId: config.dynamicBankId !== false,
     bankIdPrefix: config.bankIdPrefix,
+    bankId: config.bankId, // Direct bank ID override
     excludeProviders: Array.isArray(config.excludeProviders) ? config.excludeProviders : [],
+    maxRecallTokens: config.maxRecallTokens,
+    retainFilter: config.retainFilter,
   };
 }
 
@@ -470,8 +479,10 @@ export default function (api: MoltbotPluginAPI) {
       console.log(`[Hindsight] Custom bank mission configured: "${pluginConfig.bankMission.substring(0, 50)}..."`);
     }
 
-    // Log dynamic bank ID mode
-    if (pluginConfig.dynamicBankId) {
+    // Log bank ID mode
+    if (pluginConfig.bankId) {
+      console.log(`[Hindsight] ✓ Using fixed bank ID: ${pluginConfig.bankId}`);
+    } else if (pluginConfig.dynamicBankId) {
       const prefixInfo = pluginConfig.bankIdPrefix ? ` (prefix: ${pluginConfig.bankIdPrefix})` : '';
       console.log(`[Hindsight] ✓ Dynamic bank IDs enabled${prefixInfo} - each channel gets isolated memory`);
     } else {
@@ -760,7 +771,8 @@ export default function (api: MoltbotPluginAPI) {
           return;
         }
 
-        console.log(`[Hindsight] Auto-recall for bank ${bankId}, prompt: ${prompt.substring(0, 50)}`);
+        const maxRecallTokens = pluginConfig.maxRecallTokens || 1024;
+        console.log(`[Hindsight] Auto-recall for bank ${bankId}, prompt: ${prompt.substring(0, 50)}, maxTokens: ${maxRecallTokens}`);
 
         // Recall with deduplication: reuse in-flight request for same bank
         const recallKey = bankId;
@@ -770,7 +782,7 @@ export default function (api: MoltbotPluginAPI) {
           console.log(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
           recallPromise = existing;
         } else {
-          recallPromise = client.recall({ query: prompt, max_tokens: 2048 }, RECALL_TIMEOUT_MS);
+          recallPromise = client.recall({ query: prompt, max_tokens: maxRecallTokens }, RECALL_TIMEOUT_MS);
           inflightRecalls.set(recallKey, recallPromise);
           void recallPromise.catch(() => {}).finally(() => inflightRecalls.delete(recallKey));
         }
@@ -872,6 +884,26 @@ User message: ${prompt}
         if (!transcript.trim() || transcript.length < 10) {
           console.log('[Hindsight Hook] Transcript too short, skipping');
           return;
+        }
+
+        // Apply retain filters to reduce noise
+        const retainFilter = pluginConfig.retainFilter;
+        if (retainFilter) {
+          const minLen = retainFilter.minContentLength || 50;
+          if (transcript.length < minLen) {
+            console.log(`[Hindsight Hook] Transcript below minContentLength (${transcript.length} < ${minLen}), skipping`);
+            return;
+          }
+
+          if (retainFilter.excludePatterns && retainFilter.excludePatterns.length > 0) {
+            const matchedPattern = retainFilter.excludePatterns.find(pattern =>
+              transcript.includes(pattern)
+            );
+            if (matchedPattern) {
+              console.log(`[Hindsight Hook] Transcript matched excludePattern "${matchedPattern}", skipping`);
+              return;
+            }
+          }
         }
 
         // Use unique document ID per conversation (sessionKey + timestamp)

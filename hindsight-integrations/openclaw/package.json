@@ -1,7 +1,7 @@
 {
-  "name": "@vectorize-io/hindsight-openclaw",
-  "version": "0.4.13",
-  "description": "Hindsight memory plugin for OpenClaw - biomimetic long-term memory with fact extraction",
+  "name": "@zerodski/hindsight-openclaw",
+  "version": "0.5.0",
+  "description": "Hindsight memory plugin for OpenClaw - forked with bankId override, retain filtering, and configurable recall tokens",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "type": "module",
