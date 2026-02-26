@@ -928,7 +928,91 @@ User message: ${prompt}
         console.error('[Hindsight] Error retaining messages:', error);
       }
     });
-    console.log('[Hindsight] Hooks registered');
+    // before_reset: Flush key session context to Hindsight when /new or /reset fires
+    // This runs BEFORE the session is cleared, with access to full message history
+    api.on('before_reset', async (event: any, ctx?: PluginHookAgentContext) => {
+      try {
+        const bankId = deriveBankId(ctx, pluginConfig);
+        console.log(`[Hindsight] before_reset triggered - bank: ${bankId}, reason: ${event.reason}`);
+
+        const messages = event.messages;
+        if (!Array.isArray(messages) || messages.length === 0) {
+          console.log('[Hindsight] before_reset: no messages to retain');
+          return;
+        }
+
+        // Wait for client to be ready
+        const clientGlobal = (global as any).__hindsightClient;
+        if (!clientGlobal) {
+          console.warn('[Hindsight] Client global not found, skipping before_reset retain');
+          return;
+        }
+        await clientGlobal.waitForReady();
+
+        const clientForCtx = await clientGlobal.getClientForContext(ctx);
+        if (!clientForCtx) {
+          console.warn('[Hindsight] Client not initialized, skipping before_reset retain');
+          return;
+        }
+
+        // Format full session transcript for retention
+        const transcript = messages
+          .map((msg: any) => {
+            const role = msg.role || 'unknown';
+            let content = '';
+            if (typeof msg.content === 'string') {
+              content = msg.content;
+            } else if (Array.isArray(msg.content)) {
+              content = msg.content
+                .filter((block: any) => block.type === 'text')
+                .map((block: any) => block.text)
+                .join('\n');
+            }
+            // Strip plugin-injected memory tags to prevent feedback loop
+            content = stripMemoryTags(content);
+            return `[role: ${role}]\n${content}\n[${role}:end]`;
+          })
+          .join('\n\n');
+
+        if (!transcript.trim() || transcript.length < 100) {
+          console.log('[Hindsight] before_reset: transcript too short, skipping');
+          return;
+        }
+
+        // Apply retain filters
+        const retainFilter = pluginConfig.retainFilter;
+        if (retainFilter?.excludePatterns?.length) {
+          const matched = retainFilter.excludePatterns.find((p: string) => transcript.includes(p));
+          if (matched) {
+            console.log(`[Hindsight] before_reset: matched exclude pattern "${matched}", skipping`);
+            return;
+          }
+        }
+
+        // Use a unique document ID for this session flush
+        const documentId = `session-reset-${ctx?.sessionKey || 'unknown'}-${Date.now()}`;
+
+        await clientForCtx.retain({
+          content: transcript,
+          document_id: documentId,
+          metadata: {
+            retained_at: new Date().toISOString(),
+            message_count: String(messages.length),
+            reason: event.reason || 'reset',
+            session_key: ctx?.sessionKey,
+            channel_type: ctx?.messageProvider,
+            channel_id: ctx?.channelId,
+            flush_type: 'before_reset',
+          },
+        });
+
+        console.log(`[Hindsight] before_reset: Retained ${messages.length} messages to bank ${bankId} (${documentId})`);
+      } catch (error) {
+        console.error('[Hindsight] before_reset error:', error);
+      }
+    });
+
+    console.log('[Hindsight] Hooks registered (including before_reset)');
   } catch (error) {
     console.error('[Hindsight] Plugin loading error:', error);
     if (error instanceof Error) {

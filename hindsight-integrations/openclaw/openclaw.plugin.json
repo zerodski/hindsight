@@ -63,6 +63,33 @@
       "bankIdPrefix": {
         "type": "string",
         "description": "Optional prefix for bank IDs (e.g., 'prod' results in 'prod-slack-U123'). Useful for separating environments."
+      },
+      "bankId": {
+        "type": "string",
+        "description": "Fixed bank ID override. When set, all memories go to this specific bank, ignoring dynamicBankId and bankIdPrefix. Use when you have a pre-existing bank (e.g., 'marvin')."
+      },
+      "maxRecallTokens": {
+        "type": "number",
+        "description": "Maximum tokens for recall results injected into context (default: 4096).",
+        "default": 4096
+      },
+      "retainFilter": {
+        "type": "object",
+        "description": "Filter rules to skip retaining noise (heartbeats, NO_REPLY, short messages).",
+        "properties": {
+          "minContentLength": {
+            "type": "number",
+            "description": "Minimum character length of conversation content to retain.",
+            "default": 0
+          },
+          "excludePatterns": {
+            "type": "array",
+            "items": { "type": "string" },
+            "description": "Skip retaining if conversation content contains any of these strings.",
+            "default": []
+          }
+        },
+        "additionalProperties": false
       }
     },
     "additionalProperties": false
