@@ -747,6 +747,13 @@ export default function (api: MoltbotPluginAPI) {
         if (!extracted) {
           return;
         }
+
+        // Skip recall for short messages — "yes", "ok", "proceed", etc. don't benefit from memory injection
+        if (extracted.length < 20) {
+          console.log(`[Hindsight] Skipping recall for short message (${extracted.length} chars): "${extracted}"`);
+          return;
+        }
+
         let prompt = extracted;
 
         // Truncate — Hindsight API recall has a 500 token limit; 800 chars stays safely under even with non-ASCII
@@ -782,7 +789,7 @@ export default function (api: MoltbotPluginAPI) {
           console.log(`[Hindsight] Reusing in-flight recall for bank ${bankId}`);
           recallPromise = existing;
         } else {
-          recallPromise = client.recall({ query: prompt, max_tokens: maxRecallTokens }, RECALL_TIMEOUT_MS);
+          recallPromise = client.recall({ query: prompt, max_tokens: maxRecallTokens, types: ['world', 'experience'] }, RECALL_TIMEOUT_MS);
           inflightRecalls.set(recallKey, recallPromise);
           void recallPromise.catch(() => {}).finally(() => inflightRecalls.delete(recallKey));
         }
@@ -820,119 +827,230 @@ User message: ${prompt}
       }
     });
 
-    // Hook signature: (event, ctx) where event has {messages, success, error?, durationMs?}
+    // RE-ENABLED 2026-03-07: Smart triage now uses Claude Code (Sonnet 4.5 via Max sub)
+    // instead of llama3.2 3B. Much better judgment for retain/skip decisions, zero cost.
+    // 2026-03-07: Only runs every TRIAGE_INTERVAL turns to conserve Max quota.
+    const TRIAGE_INTERVAL = 10;
+    const triageTurnCounters: Record<string, number> = {};
+
     api.on('agent_end', async (event: any, ctx?: PluginHookAgentContext) => {
       try {
-        // Use context from this hook, or fall back to context captured in before_agent_start
         const effectiveCtx = ctx || currentAgentContext;
+        const sessionKey = effectiveCtx?.sessionKey || currentSessionKey || '';
+
+        // Skip cron/subagent sessions
+        if (sessionKey.includes(':cron:') || sessionKey.includes(':subagent:')) {
+          return;
+        }
 
         // Check if this provider is excluded
         if (effectiveCtx?.messageProvider && pluginConfig.excludeProviders?.includes(effectiveCtx.messageProvider)) {
-          console.log(`[Hindsight] Skipping retain for excluded provider: ${effectiveCtx.messageProvider}`);
           return;
         }
-
-        // Derive bank ID from context
-        const bankId = deriveBankId(effectiveCtx, pluginConfig);
-        console.log(`[Hindsight Hook] agent_end triggered - bank: ${bankId}`);
 
         // Check event success and messages
         if (!event.success || !Array.isArray(event.messages) || event.messages.length === 0) {
-          console.log('[Hindsight Hook] Skipping: success:', event.success, 'messages:', event.messages?.length);
           return;
         }
 
-        // Wait for client to be ready
-        const clientGlobal = (global as any).__hindsightClient;
-        if (!clientGlobal) {
-          console.warn('[Hindsight] Client global not found, skipping retain');
+        // Turn counter: only triage every TRIAGE_INTERVAL turns per session
+        // This conserves Claude Code / Max subscription quota
+        triageTurnCounters[sessionKey] = (triageTurnCounters[sessionKey] || 0) + 1;
+        if (triageTurnCounters[sessionKey] % TRIAGE_INTERVAL !== 0) {
           return;
         }
+        console.log(`[Hindsight Triage] Turn ${triageTurnCounters[sessionKey]} for ${sessionKey} — running triage`);
 
-        await clientGlobal.waitForReady();
+        // Use last 10 messages to match the triage interval — covers the full window
+        // since the last triage check
+        const recentMessages = event.messages.slice(-10);
+        const retainFilter = pluginConfig.retainFilter;
 
-        // Get client configured for this context's bank (async to handle mission setup)
-        const client = await clientGlobal.getClientForContext(effectiveCtx);
-        if (!client) {
-          console.warn('[Hindsight] Client not initialized, skipping retain');
-          return;
-        }
+        const recentText = recentMessages
+          .filter((msg: any) => {
+            let content = '';
+            if (typeof msg.content === 'string') content = msg.content;
+            else if (Array.isArray(msg.content)) content = msg.content.filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
 
-        // Format messages into a transcript
-        const transcript = event.messages
+            if (retainFilter?.excludePatterns?.length) {
+              if (retainFilter.excludePatterns.find((p: string) => content.includes(p))) return false;
+            }
+            return true;
+          })
           .map((msg: any) => {
             const role = msg.role || 'unknown';
             let content = '';
+            if (typeof msg.content === 'string') content = msg.content;
+            else if (Array.isArray(msg.content)) content = msg.content.filter((b: any) => b.type === 'text').map((b: any) => b.text).join('\n');
 
-            // Handle different content formats
-            if (typeof msg.content === 'string') {
-              content = msg.content;
-            } else if (Array.isArray(msg.content)) {
-              content = msg.content
-                .filter((block: any) => block.type === 'text')
-                .map((block: any) => block.text)
-                .join('\n');
-            }
-
-            // Strip plugin-injected memory tags to prevent feedback loop
             content = stripMemoryTags(content);
-
-            return `[role: ${role}]\n${content}\n[${role}:end]`;
+            // Truncate very long messages to 500 chars for triage
+            if (content.length > 500) content = content.substring(0, 500) + '...';
+            return `${role}: ${content}`;
           })
           .join('\n\n');
 
-        if (!transcript.trim() || transcript.length < 10) {
-          console.log('[Hindsight Hook] Transcript too short, skipping');
+        if (!recentText.trim() || recentText.length < 50) {
           return;
         }
 
-        // Apply retain filters to reduce noise
-        const retainFilter = pluginConfig.retainFilter;
-        if (retainFilter) {
-          const minLen = retainFilter.minContentLength || 50;
-          if (transcript.length < minLen) {
-            console.log(`[Hindsight Hook] Transcript below minContentLength (${transcript.length} < ${minLen}), skipping`);
-            return;
-          }
+        // ASYNC: Fire-and-forget triage via Claude Code CLI
+        // Don't block the agent turn — triage runs in background
+        (async () => {
+          try {
+            const { exec: execCb } = await import('node:child_process');
+            const { promisify } = await import('node:util');
+            const execAsync = promisify(execCb);
 
-          if (retainFilter.excludePatterns && retainFilter.excludePatterns.length > 0) {
-            const matchedPattern = retainFilter.excludePatterns.find(pattern =>
-              transcript.includes(pattern)
+            const triageSystemPrompt = `You are a memory triage filter. Output ONLY valid JSON, no markdown, no explanation, no tool use.
+
+DEFAULT: Skip. Only retain if there is a CLEAR, DURABLE insight.
+Retain ONLY if: explicit decision with reasoning, user preference stated, lesson/fix/workaround found, project status change, new workflow defined, architecture change.
+SKIP (return retain:false): routine ops, status checks, greetings, questions without answers, tool output/results, MCP/plugin connection logs, file listings, API responses, heartbeat results, system diagnostics, "X tools loaded", timer updates, sync results, cron output, error logs without resolution, metadata about sessions/files, assistant narrating its own actions.
+
+Output ONE JSON object:
+- If worth retaining: {"retain":true,"summary":"<what was decided/learned>","tags":["type:decision"]}
+- If not: {"retain":false}
+
+Tags must use: type: (decision|preference|lesson|workflow|architecture|troubleshooting|reference), and optionally project:, platform:, person:, domain:, client:
+Summary must describe the ACTUAL content — lead with the conclusion, not "user discussed X".`;
+
+            // Use Claude Code CLI (free via Max subscription)
+            const escapedPrompt = triageSystemPrompt.replace(/'/g, "'\\''");
+            const userMsg = `Classify these messages:\\n\\n${recentText.replace(/\\/g, '\\\\').replace(/'/g, "'\\''").replace(/\n/g, '\\n')}`;
+
+            const { stdout } = await execAsync(
+              `claude -p --system-prompt '${escapedPrompt}' --output-format text --max-turns 1 --no-session-persistence '${userMsg}'`,
+              {
+                timeout: 30000,
+                env: {
+                  ...process.env,
+                  PATH: process.env.PATH + ':/usr/local/bin:/opt/homebrew/bin:' + (process.env.HOME || '') + '/.claude/local'
+                }
+              }
             );
-            if (matchedPattern) {
-              console.log(`[Hindsight Hook] Transcript matched excludePattern "${matchedPattern}", skipping`);
+
+            // Parse triage response
+            let triageDecision: any;
+            try {
+              let responseStr = String(stdout).trim();
+              // Strip markdown code blocks if present
+              responseStr = responseStr.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+              const jsonMatch = responseStr.match(/\{[^{}]*\}/);
+              triageDecision = jsonMatch ? JSON.parse(jsonMatch[0]) : { retain: false };
+            } catch {
+              console.log('[Hindsight Triage] Could not parse Claude Code response, skipping. Raw:', String(stdout).substring(0, 200));
               return;
             }
+
+            if (!triageDecision.retain) {
+              console.log('[Hindsight Triage] Claude Code says: not worth retaining, skipping');
+              return;
+            }
+
+            console.log(`[Hindsight Triage] RETAINING: ${triageDecision.summary || 'no summary'}`);
+
+            // Content passed triage — retain the summary + recent messages to Hindsight
+            const clientGlobal = (global as any).__hindsightClient;
+            if (!clientGlobal) return;
+            await clientGlobal.waitForReady();
+            const client = await clientGlobal.getClientForContext(effectiveCtx);
+            if (!client) return;
+
+            const retainContent = triageDecision.summary
+              ? `${triageDecision.summary}\n\n---\nSource messages:\n${recentText}`
+              : recentText;
+
+            const documentId = `triage-${effectiveCtx?.sessionKey || 'session'}-${Date.now()}`;
+
+            // Use the Hindsight API directly to include tags
+            const retainPayload = JSON.stringify({
+              items: [{
+                content: retainContent,
+                context: `Smart triage retain from session ${sessionKey}`,
+                tags: [
+                  ...(triageDecision.tags || []),
+                  'source:smart-triage',
+                  'status:active'
+                ]
+              }],
+              document_id: documentId
+            });
+
+            const hindsightUrl = pluginConfig.hindsightApiUrl || 'http://127.0.0.1:8888';
+            const bankId = deriveBankId(effectiveCtx, pluginConfig);
+
+            // Use node:http for Hindsight API call
+            const { default: http } = await import('node:http');
+            await new Promise((resolve, reject) => {
+              const url = new URL(`${hindsightUrl}/v1/default/banks/${bankId}/memories`);
+              const reqH = http.request({
+                hostname: url.hostname,
+                port: url.port,
+                path: url.pathname,
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                timeout: 15000
+              }, (res: any) => {
+                let data = '';
+                res.on('data', (chunk: any) => data += chunk);
+                res.on('end', () => resolve(data));
+              });
+              reqH.on('error', reject);
+              reqH.on('timeout', () => { reqH.destroy(); reject(new Error('timeout')); });
+              reqH.write(retainPayload);
+              reqH.end();
+            });
+
+            console.log(`[Hindsight Triage] Successfully retained to bank ${bankId}: ${documentId}`);
+
+            // Post to #memory-log Discord channel for passive review
+            // React 👎 to delete; document_id included for traceability
+            try {
+              const discordToken = process.env.DISCORD_BOT_TOKEN;
+              const memoryLogChannel = '1479663187354845348';
+              if (discordToken) {
+                const tagStr = (triageDecision.tags || []).join(', ');
+                const summary = triageDecision.summary || 'No summary';
+                const logMsg = `🧠 **Memory Retained**\n> ${summary}\n\n**Tags:** \`${tagStr || 'none'}\`\n**Source:** \`${sessionKey}\`\n**Doc ID:** \`${documentId}\`\n\n_React 👎 to delete this memory_`;
+                const discordPayload = JSON.stringify({ content: logMsg });
+
+                const { default: https } = await import('node:https');
+                const discordReq = https.request({
+                  hostname: 'discord.com',
+                  path: `/api/v10/channels/${memoryLogChannel}/messages`,
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bot ${discordToken}`,
+                    'Content-Length': Buffer.byteLength(discordPayload)
+                  },
+                  timeout: 5000
+                }, () => {});
+                discordReq.on('error', () => {});
+                discordReq.write(discordPayload);
+                discordReq.end();
+              }
+            } catch (discordErr: any) {
+              // Non-fatal — logging to Discord is best-effort
+              console.log(`[Hindsight Triage] Discord log failed (non-fatal): ${discordErr.message}`);
+            }
+          } catch (triageError: any) {
+            // Triage failure is non-fatal — content will be caught by harvest or before_reset
+            console.log(`[Hindsight Triage] Triage failed (non-fatal): ${triageError.message || triageError}`);
           }
-        }
-
-        // Use unique document ID per conversation (sessionKey + timestamp)
-        // Static sessionKey (e.g. "agent:main:main") causes CASCADE delete of old memories
-        const documentId = `${effectiveCtx?.sessionKey || currentSessionKey || 'session'}-${Date.now()}`;
-
-        // Retain to Hindsight
-        await client.retain({
-          content: transcript,
-          document_id: documentId,
-          metadata: {
-            retained_at: new Date().toISOString(),
-            message_count: String(event.messages.length),
-            channel_type: effectiveCtx?.messageProvider,
-            channel_id: effectiveCtx?.channelId,
-            sender_id: effectiveCtx?.senderId,
-          },
-        });
-
-        console.log(`[Hindsight] Retained ${event.messages.length} messages to bank ${bankId} for session ${documentId}`);
+        })();
       } catch (error) {
         console.error('[Hindsight] Error retaining messages:', error);
       }
     });
-    // before_reset: Flush key session context to Hindsight when /new or /reset fires
-    // This runs BEFORE the session is cleared, with access to full message history
+    // before_reset: Triage session transcript via Claude Code before flushing to Hindsight
+    // Runs BEFORE the session is cleared on /new or /reset
+    // 2026-03-07: Now triages via Claude Code instead of dumping raw transcript (fixes noise)
     api.on('before_reset', async (event: any, ctx?: PluginHookAgentContext) => {
       try {
         const bankId = deriveBankId(ctx, pluginConfig);
+        const sessionKey = ctx?.sessionKey || 'unknown';
         console.log(`[Hindsight] before_reset triggered - bank: ${bankId}, reason: ${event.reason}`);
 
         const messages = event.messages;
@@ -941,22 +1059,29 @@ User message: ${prompt}
           return;
         }
 
-        // Wait for client to be ready
-        const clientGlobal = (global as any).__hindsightClient;
-        if (!clientGlobal) {
-          console.warn('[Hindsight] Client global not found, skipping before_reset retain');
-          return;
-        }
-        await clientGlobal.waitForReady();
+        // Filter out noise messages
+        const retainFilter = pluginConfig.retainFilter;
+        const filteredMessages = messages.filter((msg: any) => {
+          let content = '';
+          if (typeof msg.content === 'string') {
+            content = msg.content;
+          } else if (Array.isArray(msg.content)) {
+            content = msg.content
+              .filter((block: any) => block.type === 'text')
+              .map((block: any) => block.text)
+              .join('\n');
+          }
+          if (retainFilter?.excludePatterns?.length) {
+            const matched = retainFilter.excludePatterns.find((p: string) => content.includes(p));
+            if (matched) return false;
+          }
+          return true;
+        });
 
-        const clientForCtx = await clientGlobal.getClientForContext(ctx);
-        if (!clientForCtx) {
-          console.warn('[Hindsight] Client not initialized, skipping before_reset retain');
-          return;
-        }
+        console.log(`[Hindsight] before_reset: ${messages.length} total messages, ${filteredMessages.length} after filtering`);
 
-        // Format full session transcript for retention
-        const transcript = messages
+        // Build a condensed transcript for triage (truncate each message to keep it manageable)
+        const transcript = filteredMessages
           .map((msg: any) => {
             const role = msg.role || 'unknown';
             let content = '';
@@ -968,45 +1093,149 @@ User message: ${prompt}
                 .map((block: any) => block.text)
                 .join('\n');
             }
-            // Strip plugin-injected memory tags to prevent feedback loop
             content = stripMemoryTags(content);
-            return `[role: ${role}]\n${content}\n[${role}:end]`;
+            // Truncate individual messages to 300 chars for triage prompt
+            if (content.length > 300) content = content.substring(0, 300) + '...';
+            return `${role}: ${content}`;
           })
           .join('\n\n');
 
         if (!transcript.trim() || transcript.length < 100) {
-          console.log('[Hindsight] before_reset: transcript too short, skipping');
+          console.log('[Hindsight] before_reset: transcript too short after filtering, skipping');
           return;
         }
 
-        // Apply retain filters
-        const retainFilter = pluginConfig.retainFilter;
-        if (retainFilter?.excludePatterns?.length) {
-          const matched = retainFilter.excludePatterns.find((p: string) => transcript.includes(p));
-          if (matched) {
-            console.log(`[Hindsight] before_reset: matched exclude pattern "${matched}", skipping`);
+        // Triage via Claude Code CLI — extract only durable insights
+        try {
+          const { exec: execCb } = await import('node:child_process');
+          const { promisify } = await import('node:util');
+          const execAsync = promisify(execCb);
+
+          const triageSystemPrompt = `You are a session knowledge extractor. Given a conversation transcript, extract ONLY durable, reusable knowledge. Output valid JSON array, no markdown.
+
+DEFAULT: Most conversations have little worth retaining. Be aggressive about filtering.
+Extract ONLY: explicit decisions with reasoning, user preferences, lessons/fixes/workarounds, project status changes, new workflows, architecture changes.
+SKIP: routine ops, status checks, greetings, Q&A without lasting value, tool output, file listings, API responses, heartbeats, diagnostics, timer updates, sync results, cron output, error logs without resolution.
+
+Output a JSON object:
+- If insights found: {"items":[{"summary":"<conclusion first, then why>","tags":["type:decision","project:X"]},...]}
+- If nothing durable: {"items":[]}
+
+Each summary must be under 200 words, lead with the conclusion, include specific names.
+Tags must use: type: (decision|preference|lesson|workflow|architecture|troubleshooting|reference), and optionally project:, platform:, person:, domain:, client:`;
+
+          const escapedPrompt = triageSystemPrompt.replace(/'/g, "'\\''");
+          // Truncate transcript to ~4000 chars to keep Claude Code call fast
+          const truncatedTranscript = transcript.length > 4000 ? transcript.substring(0, 4000) + '\n\n[...truncated...]' : transcript;
+          const userMsg = `Extract durable knowledge from this session transcript:\\n\\n${truncatedTranscript.replace(/\\/g, '\\\\').replace(/'/g, "'\\''").replace(/\n/g, '\\n')}`;
+
+          const { stdout } = await execAsync(
+            `claude -p --system-prompt '${escapedPrompt}' --output-format text --max-turns 1 --no-session-persistence '${userMsg}'`,
+            {
+              timeout: 60000, // longer timeout for session-length content
+              env: {
+                ...process.env,
+                PATH: process.env.PATH + ':/usr/local/bin:/opt/homebrew/bin:' + (process.env.HOME || '') + '/.claude/local'
+              }
+            }
+          );
+
+          // Parse triage response
+          let extractedItems: Array<{ summary: string; tags: string[] }> = [];
+          try {
+            let responseStr = String(stdout).trim();
+            responseStr = responseStr.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '');
+            const jsonMatch = responseStr.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+              const parsed = JSON.parse(jsonMatch[0]);
+              extractedItems = Array.isArray(parsed.items) ? parsed.items : [];
+            }
+          } catch {
+            console.log('[Hindsight] before_reset: Could not parse Claude Code triage response, skipping. Raw:', String(stdout).substring(0, 200));
             return;
           }
+
+          if (extractedItems.length === 0) {
+            console.log('[Hindsight] before_reset: Claude Code found no durable knowledge, skipping');
+            return;
+          }
+
+          console.log(`[Hindsight] before_reset: Claude Code extracted ${extractedItems.length} insights`);
+
+          // Retain each extracted item to Hindsight via API
+          const hindsightUrl = pluginConfig.hindsightApiUrl || 'http://127.0.0.1:8888';
+          const { default: http } = await import('node:http');
+
+          for (const item of extractedItems) {
+            const documentId = `reset-${sessionKey}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+            const retainPayload = JSON.stringify({
+              items: [{
+                content: item.summary,
+                context: `before_reset extraction from session ${sessionKey}`,
+                tags: [
+                  ...(item.tags || []),
+                  'source:before-reset',
+                  'status:active'
+                ]
+              }],
+              document_id: documentId
+            });
+
+            await new Promise<void>((resolve, reject) => {
+              const url = new URL(`${hindsightUrl}/v1/default/banks/${bankId}/memories`);
+              const reqH = http.request({
+                hostname: url.hostname,
+                port: url.port,
+                path: url.pathname,
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                timeout: 15000
+              }, (res: any) => {
+                let data = '';
+                res.on('data', (chunk: any) => data += chunk);
+                res.on('end', () => resolve());
+              });
+              reqH.on('error', reject);
+              reqH.on('timeout', () => { reqH.destroy(); reject(new Error('timeout')); });
+              reqH.write(retainPayload);
+              reqH.end();
+            });
+
+            // Post to #memory-log Discord channel
+            try {
+              const discordToken = process.env.DISCORD_BOT_TOKEN;
+              const memoryLogChannel = '1479663187354845348';
+              if (discordToken) {
+                const tagStr = (item.tags || []).join(', ');
+                const logMsg = `🧠 **Memory Retained** (session reset)\n> ${item.summary.substring(0, 200)}\n\n**Tags:** \`${tagStr || 'none'}\`\n**Source:** \`${sessionKey}\`\n**Doc ID:** \`${documentId}\`\n\n_React 👎 to delete this memory_`;
+                const discordPayload = JSON.stringify({ content: logMsg });
+                const { default: https } = await import('node:https');
+                const discordReq = https.request({
+                  hostname: 'discord.com',
+                  path: `/api/v10/channels/${memoryLogChannel}/messages`,
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bot ${discordToken}`,
+                    'Content-Length': Buffer.byteLength(discordPayload)
+                  },
+                  timeout: 5000
+                }, () => {});
+                discordReq.on('error', () => {});
+                discordReq.write(discordPayload);
+                discordReq.end();
+              }
+            } catch {
+              // Non-fatal
+            }
+          }
+
+          console.log(`[Hindsight] before_reset: Retained ${extractedItems.length} insights to bank ${bankId}`);
+        } catch (triageError: any) {
+          console.error('[Hindsight] before_reset triage failed:', triageError.message || triageError);
+          // Fallback: don't retain raw transcript — the nightly harvest will catch it
+          console.log('[Hindsight] before_reset: Falling back to nightly harvest (no raw dump)');
         }
-
-        // Use a unique document ID for this session flush
-        const documentId = `session-reset-${ctx?.sessionKey || 'unknown'}-${Date.now()}`;
-
-        await clientForCtx.retain({
-          content: transcript,
-          document_id: documentId,
-          metadata: {
-            retained_at: new Date().toISOString(),
-            message_count: String(messages.length),
-            reason: event.reason || 'reset',
-            session_key: ctx?.sessionKey,
-            channel_type: ctx?.messageProvider,
-            channel_id: ctx?.channelId,
-            flush_type: 'before_reset',
-          },
-        });
-
-        console.log(`[Hindsight] before_reset: Retained ${messages.length} messages to bank ${bankId} (${documentId})`);
       } catch (error) {
         console.error('[Hindsight] before_reset error:', error);
       }
