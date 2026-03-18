@@ -220,10 +220,13 @@ export class HindsightClient {
       ? (console.warn(`[Hindsight] Truncating recall query from ${request.query.length} to ${MAX_QUERY_CHARS} chars`),
          request.query.substring(0, MAX_QUERY_CHARS))
       : request.query;
-    const body = {
+    const body: Record<string, unknown> = {
       query,
       max_tokens: request.max_tokens || 1024,
     };
+    if (request.types && request.types.length > 0) {
+      body.types = request.types;
+    }
 
     const res = await fetch(url, {
       method: 'POST',

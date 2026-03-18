@@ -76,6 +76,7 @@ export interface RetainResponse {
 export interface RecallRequest {
   query: string;
   max_tokens?: number;
+  types?: string[];
 }
 
 export interface RecallResponse {
