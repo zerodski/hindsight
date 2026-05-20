@@ -1806,13 +1806,27 @@ def _register_routes(app: FastAPI):
     @app.get(
         "/metrics",
         summary="Prometheus metrics endpoint",
-        description="Exports metrics in Prometheus format for scraping",
+        description="Exports metrics in Prometheus format for scraping. "
+        "Protected by HINDSIGHT_API_METRICS_AUTH_TOKEN when set.",
         tags=["Monitoring"],
     )
-    async def metrics_endpoint():
-        """Return Prometheus metrics."""
-        from fastapi.responses import Response
+    async def metrics_endpoint(authorization: str | None = Header(default=None)):
+        """Return Prometheus metrics, optionally guarded by bearer token."""
+        import os
+
+        from fastapi.responses import JSONResponse, Response
         from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
+
+        metrics_token = os.environ.get("HINDSIGHT_API_METRICS_AUTH_TOKEN")
+        if metrics_token:
+            token: str | None = None
+            if authorization:
+                if authorization.lower().startswith("bearer "):
+                    token = authorization[7:].strip()
+                else:
+                    token = authorization.strip()
+            if not token or token != metrics_token:
+                return JSONResponse(status_code=401, content={"error": "Unauthorized"})
 
         metrics_data = generate_latest()
         return Response(content=metrics_data, media_type=CONTENT_TYPE_LATEST)
